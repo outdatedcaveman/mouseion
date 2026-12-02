@@ -197,12 +197,12 @@ async def _download_pdf(client: httpx.AsyncClient, url: str, dest: Path) -> bool
                     if not chunk:
                         continue
                     if not saw_bytes:
-                        first = chunk[:16]
+                        first = chunk[:1024]
                         saw_bytes = True
                     fh.write(chunk)
-        if not tmp.exists() or tmp.stat().st_size < 1024:
+        if not tmp.exists() or tmp.stat().st_size < 2048:
             return False
-        looks_pdf = first.startswith(b"%PDF") or "pdf" in content_type or url.lower().split("?", 1)[0].endswith(".pdf")
+        looks_pdf = b"%PDF-" in first  # the bytes decide (src/mouseion/pdf_bytes.py); headers and suffixes lied 537 times
         if not looks_pdf:
             return False
         os.replace(tmp, dest)
