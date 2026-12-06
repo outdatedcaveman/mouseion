@@ -132,12 +132,16 @@ async def _download(
             filename = _make_filename(ref) + ".pdf"
             path = storage / filename
             bytes_written = 0
+            head = b""
             with path.open("wb") as fh:
                 async for chunk in resp.aiter_bytes(65536):  # 64 KB chunks
+                    if len(head) < 1024:
+                        head += chunk[:1024]
                     fh.write(chunk)
                     bytes_written += len(chunk)
 
-        if bytes_written < 1024:  # suspiciously small — reject
+        from mouseion.pdf_bytes import MIN_PDF_BYTES, looks_like_pdf
+        if bytes_written < MIN_PDF_BYTES or not looks_like_pdf(head):  # an HTML page is not a PDF
             path.unlink(missing_ok=True)
             return None
         return path

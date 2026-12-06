@@ -669,16 +669,16 @@ async def _stream_download(
                         async for chunk in resp.aiter_bytes(65536):
                             if is_first_chunk:
                                 is_first_chunk = False
-                                # Validate PDF magic bytes if not explicitly labeled as PDF
+                                # The bytes decide, whatever the Content-Type says (pdf_bytes.py)
+                                from mouseion.pdf_bytes import looks_like_pdf
+                                is_pdf = looks_like_pdf(chunk)
                                 if not is_pdf:
-                                    if chunk.startswith(b"%PDF"):
-                                        is_pdf = True
-                                    else:
-                                        break
+                                    break
                             fh.write(chunk)
                             bytes_written += len(chunk)
 
-                    if not is_pdf or bytes_written < 1024:
+                    from mouseion.pdf_bytes import MIN_PDF_BYTES
+                    if not is_pdf or bytes_written < MIN_PDF_BYTES:
                         dest.unlink(missing_ok=True)
                         return False
                     if not _resolver:
@@ -1075,8 +1075,9 @@ async def _scihub_lookup(
             if not pdf_urls:
                 # Maybe the response IS the PDF (check content-type)
                 ct = resp.headers.get("content-type", "")
+                from mouseion.pdf_bytes import MIN_PDF_BYTES, looks_like_pdf
                 if "pdf" in ct.lower():
-                    if len(resp.content) >= 1024:
+                    if len(resp.content) >= MIN_PDF_BYTES and looks_like_pdf(resp.content[:1024]):
                         dest.write_bytes(resp.content)
                         return True
                 continue
