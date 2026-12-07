@@ -246,13 +246,17 @@ def search(query: str, n: int = 10, ext: Optional[str] = None, lang: Optional[st
     cols = "b.md5, b.title, b.author, b.publisher, b.year, b.lang, b.ext, b.size, b.isbn, b.doi, b.series, b.sources"
     where, args = [], []
     if ext:
-        where.append("b.ext = ?"); args.append(ext.lower())
+        where.append("b.ext = ?")
+        args.append(ext.lower())
     if lang:
-        where.append("lower(b.lang) LIKE ?"); args.append(lang.lower() + "%")
+        where.append("lower(b.lang) LIKE ?")
+        args.append(lang.lower() + "%")
     if year_from:
-        where.append("b.year >= ?"); args.append(int(year_from))
+        where.append("b.year >= ?")
+        args.append(int(year_from))
     if year_to:
-        where.append("b.year <= ?"); args.append(int(year_to))
+        where.append("b.year <= ?")
+        args.append(int(year_to))
     extra = (" AND " + " AND ".join(where)) if where else ""
     q = (query or "").strip()
     try:
