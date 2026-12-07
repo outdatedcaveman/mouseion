@@ -232,6 +232,19 @@ def tools(lib, kb) -> Dict[str, tuple]:
         return St.search(lib, kb, a["query"], a.get("kind"), a.get("n", 10))
 
     @tool(
+        "search_annas",
+        "Search Anna's Archive's book catalog (LibGen, Z-Library: title/author/publisher/series full text, or an "
+        "ISBN, DOI or md5). Metadata only, from the local mirror index; returns md5, format, size and the archive "
+        "link. Optional filters: ext (pdf, epub, djvu...), lang, year_from, year_to.",
+        _schema({"query": STR, "n": INT, "ext": STR, "lang": STR, "year_from": INT, "year_to": INT}, ["query"]),
+    )
+    def _(a):
+        from mouseion import annas_catalog as A
+
+        return A.search(a["query"], a.get("n", 10), a.get("ext"), a.get("lang"), a.get("year_from"),
+                        a.get("year_to"))
+
+    @tool(
         "kb_stats",
         "Coverage of the knowledge base: references, indexed PDFs by status, passages, citation edges, notes.",
         _schema({}),

@@ -264,12 +264,14 @@ _SCIHUB_MIRRORS = [
     "https://sci-hub.ren",
 ]
 
-# Anna's Archive mirrors
-_ANNAS_MIRRORS = [
-    "https://annas-archive.org",
-    "https://annas-archive.se",
-    "https://annas-archive.li",
-]
+# Anna's Archive mirrors. Checked from the PC on 2026-12-07: .org and .se are suspended (no DNS answer, also over
+# DoH), .li and .pm now serve a domain-parking ad redirect (never fetch "download" links from those), and the live
+# domains (.gl, .gd, .pk, per Wikipedia's infobox) sit behind DDoS-Guard, which answers scripted requests with 403.
+# MOUSEION_ANNAS_MIRRORS (comma-separated base URLs) overrides the list when the domains move again.
+_ANNAS_MIRRORS = [m.strip().rstrip("/") for m in os.environ.get(
+    "MOUSEION_ANNAS_MIRRORS",
+    "https://annas-archive.gl,https://annas-archive.gd,https://annas-archive.pk",
+).split(",") if m.strip()]
 
 _active_scihub_mirror = None
 _active_annas_mirror = None
