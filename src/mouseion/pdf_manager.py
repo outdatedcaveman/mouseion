@@ -158,12 +158,30 @@ class TemporaryDownloadError(Exception):
 # PDF directory helpers
 # ---------------------------------------------------------------------------
 
+def _drive_mounts() -> list:
+    """Drive for desktop "My Drive" roots that really are the Drive mount: DRIVE_ROOT, then G:..Z: with a My Drive
+    folder. A local folder merely named "Google Drive" never counts."""
+    out = []
+    env = os.environ.get("MOUSEION_DRIVE_ROOT")
+    if env and Path(env).exists():
+        out.append(Path(env))
+    if sys.platform == "win32":
+        for letter in "GHIJKLMNOPQRSTUVWXYZ":
+            p = Path(f"{letter}:/My Drive")
+            try:
+                if p.is_dir():
+                    out.append(p)
+            except OSError:
+                continue
+    return out
+
+
 def get_pdf_dir() -> Path:
     """Return the configured PDF storage directory, creating it if needed.
 
     Resolution order:
       1. ``pdf_storage_path`` from config / settings (if non-default and non-empty)
-      2. ``~/Google Drive/Mouseion PDFs/`` if the Google Drive desktop folder exists
+      2. ``<Drive for desktop mount>/Mouseion PDFs/`` (G:\\My Drive by default, or MOUSEION_DRIVE_ROOT)
       3. ``~/Mouseion PDFs/``
     """
     from .config import get_config
@@ -177,15 +195,13 @@ def get_pdf_dir() -> Path:
     if configured and configured != default_pdfs:
         pdf_dir = Path(configured).expanduser()
     else:
-        # Try Google Drive desktop folder (common Windows path)
-        gdrive = Path.home() / "Google Drive"
-        if not gdrive.exists():
-            # Also check the newer "My Drive" path
-            gdrive = Path.home() / "Google Drive" / "My Drive"
-        if gdrive.exists():
-            pdf_dir = gdrive / "Mouseion PDFs"
-        else:
-            pdf_dir = Path.home() / "Mouseion PDFs"
+        # Drive for desktop's mount (G:\My Drive by default, or DRIVE_ROOT). NOT ~/Google Drive: on this PC that is
+        # a plain local folder left by the old Backup and Sync, so the old rule filled C: with 34.5 GB of PDFs
+        # under a folder that only looked like Drive (found 2026-12-07).
+        pdf_dir = Path.home() / "Mouseion PDFs"
+        for root in _drive_mounts():
+            pdf_dir = root / "Mouseion PDFs"
+            break
 
     pdf_dir.mkdir(parents=True, exist_ok=True)
     return pdf_dir
