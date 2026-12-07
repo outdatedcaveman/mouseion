@@ -248,6 +248,27 @@ def tools(lib, kb) -> Dict[str, tuple]:
         return {"error": "give ref_id or query"}
 
     @tool(
+        "evidence_checks",
+        "Post-publication checks on papers from Evidence Guide (citation audits such as substantive citation of a "
+        "retracted work, statistical recalculations, image checks, reruns). Give doi (or ref_id) for that paper's "
+        "check records with source, licence and credit; give nothing for the library papers that have checks "
+        "(from the last scan). A paper without records has NOT thereby passed any check.",
+        _schema({"doi": STR, "ref_id": STR, "n": INT}),
+    )
+    def _(a):
+        from mouseion.kb import evidence_checks as EC
+
+        doi = a.get("doi")
+        if not doi and a.get("ref_id") and lib is not None:
+            row = lib.execute("SELECT doi FROM refs WHERE id = ?", (a["ref_id"],)).fetchone()
+            doi = row[0] if row else None
+        if doi:
+            return {"doi": doi, "records": EC.records(doi, a.get("n", 20))}
+        if a.get("ref_id"):
+            return {"error": "that reference has no DOI"}
+        return EC.flagged(kb, a.get("n", 50))
+
+    @tool(
         "search_annas",
         "Search Anna's Archive's book catalog (LibGen, Z-Library: title/author/publisher/series full text, or an "
         "ISBN, DOI or md5). Metadata only, from the local mirror index; returns md5, format, size and the archive "
