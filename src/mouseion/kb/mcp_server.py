@@ -232,6 +232,22 @@ def tools(lib, kb) -> Dict[str, tuple]:
         return St.search(lib, kb, a["query"], a.get("kind"), a.get("n", 10))
 
     @tool(
+        "bookgraph",
+        "Books and authors a library book cites in its running text (BookGraph): give ref_id for what it cites "
+        "(grouped, most-mentioned first, with pages and context), or query (an author or title) for which scanned "
+        "library books mention it. Documents are scanned with python -m mouseion.kb.bookgraph scan <ref_id>.",
+        _schema({"ref_id": STR, "query": STR, "n": INT}),
+    )
+    def _(a):
+        from mouseion.kb import bookgraph as B
+
+        if a.get("ref_id"):
+            return B.cites(kb, a["ref_id"], a.get("n", 50))
+        if a.get("query"):
+            return B.cited_by(kb, a["query"], a.get("n", 50))
+        return {"error": "give ref_id or query"}
+
+    @tool(
         "search_annas",
         "Search Anna's Archive's book catalog (LibGen, Z-Library: title/author/publisher/series full text, or an "
         "ISBN, DOI or md5). Metadata only, from the local mirror index; returns md5, format, size and the archive "
