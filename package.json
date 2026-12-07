@@ -57,7 +57,7 @@
     "fs-extra": "^11.3.5",
     "ftl-tx": "^0.16.0",
     "globals": "^17.6.0",
-    "globby": "^6.1.0",
+    "globby": "^16.2.4",
     "jspath": "^0.4.0",
     "mocha": "^11.7.6",
     "multimatch": "^2.1.0",
