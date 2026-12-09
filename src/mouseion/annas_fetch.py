@@ -9,9 +9,11 @@ anything. The catalog already knows, offline, which files exist and their md5. T
               and keeps it ONLY if the downloaded bytes hash to that md5, so a wrong file can never be filed
   lookup      the pdf_manager strategy (one reference)
   sweep       the backlog: every library reference still without a PDF, including books with only an ISBN or a
-              title that the DOI-based sweeps never try. Own attempt ledger ("annas_catalog_v1").
+              title that the DOI-based sweeps never try. Own attempt ledger ("annas_catalog_v1"). Every mirror
+              request takes a slot from api_router's "md5_mirror" budget (MOUSEION_MD5_PER_DAY, default 300/day,
+              4/min, 8 s apart, backoff on 403/429); when it is spent the sweep pauses until the next day.
 
-    python -m mouseion.annas_fetch sweep [--limit N] [--dry-run]
+    python -m mouseion.annas_fetch sweep [--limit N] [--dry-run] [--wait]
     python -m mouseion.annas_fetch try <ref_id>
 """
 from __future__ import annotations
@@ -138,43 +140,107 @@ def download_links(html: str, base: str) -> list[str]:
     return out
 
 
-async def fetch_md5(client, md5: str, dest: Path) -> bool:
-    """Download the file with this md5 into dest; True only when the saved bytes hash to md5. Bytes land in
-    '<dest>.part' first and are moved into dest only after the md5 check, and never over an existing file."""
+QUOTA_API = "md5_mirror"   # api_router budget shared by the sweep and pdf_manager strategy 7.5 (see api_router)
+BLOCKS_BEFORE_SKIP = 3     # a mirror that blocks this many times in a row is skipped for the rest of the run
+DOWNLOADS_PER_PAGE = 2     # download links tried per mirror page (each one costs budget)
+
+
+class QuotaPaused(Exception):
+    """The md5-mirror budget for today is spent (or the mirrors asked us to back off). Not a miss."""
+
+
+_blocked: dict[str, int] = {}
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlsplit
+    return urlsplit(url).netloc.lower()
+
+
+async def _polite(router, max_wait: float) -> None:
+    if router is not None and not await router.acquire(QUOTA_API, max_wait=max_wait):
+        raise QuotaPaused(f"{QUOTA_API} budget spent or cooling down")
+
+
+def _report(router, host: str, code, ok: bool) -> None:
+    if ok:
+        _blocked.pop(host, None)
+    elif code in (403, 429, 503) or code is None:
+        _blocked[host] = _blocked.get(host, 0) + 1
+    if router is not None:
+        router.report(QUOTA_API, code, ok)
+
+
+async def fetch(client, md5: str, dest: Path, router=None, max_wait: float = 120.0) -> str:
+    """Download the file with this md5 into dest. Returns 'found' (bytes hash to md5), 'absent' (every mirror
+    answered and none had it) or 'trouble' (blocked, rate-limited or down: try again another day). Every request
+    first takes a slot from the router's md5_mirror budget; when that is spent, QuotaPaused is raised.
+    Bytes land in '<dest>.part' and move into dest only after the md5 check, never over an existing file."""
     from mouseion import pdf_manager as P
     md5 = md5.lower()
     if dest.exists() and dest.stat().st_size >= 1024:
-        return False
+        return "absent"
     final, dest = dest, dest.with_name(dest.name + ".part")
+    trouble = False
     for tpl in mirrors():
         url = tpl.format(md5=md5)
+        host = _host(url)
+        if _blocked.get(host, 0) >= BLOCKS_BEFORE_SKIP:
+            trouble = True
+            continue
+        await _polite(router, max_wait)
         try:
             r = await client.get(url, timeout=20.0)
         except Exception as e:  # noqa: BLE001 - a dead mirror is normal; try the next one
             logger.debug("md5 mirror %s failed: %s", url, e)
+            _report(router, host, None, False)
+            trouble = True
+            continue
+        if r.status_code == 404:
+            _report(router, host, 404, True)          # answered: it does not have this file
             continue
         if r.status_code != 200:
+            _report(router, host, r.status_code, False)
+            trouble = True
             continue
-        links = [url] if "html" not in r.headers.get("content-type", "").lower() else download_links(r.text, str(r.url))
-        for link in links[:4]:
+        _report(router, host, 200, True)
+        html = "html" in r.headers.get("content-type", "").lower()
+        links = download_links(r.text, str(r.url)) if html else [url]
+        for link in links[:DOWNLOADS_PER_PAGE]:
+            await _polite(router, max_wait)
             try:
                 ok = await P._stream_download(client, link, dest, follow_html_links=False)
             except Exception as e:  # noqa: BLE001 - blocked/rate-limited link: try the next one
                 logger.debug("md5 download %s failed: %s", link, e)
+                _report(router, _host(link), 429 if "rate" in str(e).lower() else None, False)
+                trouble = True
                 ok = False
             if ok:
                 if _md5_file(dest) == md5:
                     os.replace(dest, final)
-                    return True
+                    _report(router, _host(link), 200, True)
+                    return "found"
                 dest.unlink(missing_ok=True)       # our own .part download, never a library file
-    return False
+    return "trouble" if trouble else "absent"
+
+
+async def fetch_md5(client, md5: str, dest: Path, router=None) -> bool:
+    """True only when a file with this md5 was downloaded into dest (see fetch)."""
+    return await fetch(client, md5, dest, router) == "found"
 
 
 async def lookup(client, ref, dest: Path) -> dict | None:
-    """pdf_manager strategy: the first catalog candidate whose md5-verified file downloads; its row, or None."""
+    """pdf_manager strategy: the first catalog candidate whose md5-verified file downloads; its row, or None.
+    Uses the same md5_mirror budget as the sweep; a spent budget is a temporary failure, not a miss."""
+    from mouseion.api_router import get_router
+    from mouseion.pdf_manager import TemporaryDownloadError
+    router = get_router()
     for c in candidates(ref):
-        if await fetch_md5(client, c["md5"], dest):
-            return c
+        try:
+            if await fetch(client, c["md5"], dest, router, max_wait=5.0) == "found":
+                return c
+        except QuotaPaused as e:
+            raise TemporaryDownloadError(str(e)) from e
     return None
 
 
@@ -194,57 +260,116 @@ def _targets(db, limit: int | None) -> list:
     return out
 
 
-async def sweep(limit: int | None = None, dry_run: bool = False, progress=print) -> dict:
-    """Try the catalog for every reference still without a PDF; files go where pdf_manager puts PDFs."""
+def quota(router=None) -> dict:
+    from mouseion.api_router import _DEFAULT_LIMITS, get_router
+    st = (router or get_router()).status().get(QUOTA_API) or {}
+    return {"used_today": st.get("day_count", 0), "per_day": st.get("per_day") or _DEFAULT_LIMITS[QUOTA_API].per_day,
+            "cooling_s": st.get("cooldown_s", 0)}
+
+
+async def sweep(limit: int | None = None, dry_run: bool = False, progress=print, state: dict | None = None,
+                stop=None, wait_for_quota: bool = False) -> dict:
+    """Try the catalog for every reference still without a PDF; files go where pdf_manager puts PDFs.
+
+    Network use is capped by the router's md5_mirror budget (per minute, per day, minimum spacing, backoff on
+    403/429). When the day's budget is spent the sweep pauses: it returns ('paused') or, with wait_for_quota,
+    waits for the next day and continues. `state` (a dict) is updated live for the app; `stop` (a
+    threading.Event) ends the sweep between references. Only a reference whose candidates every mirror answered
+    for is recorded as a miss; blocked or rate-limited ones stay eligible."""
+    import asyncio
+
     import httpx
 
     from mouseion import annas_catalog as A
     from mouseion.api_router import get_router
     from mouseion.db import RefDatabase
     from mouseion.pdf_manager import _tally_bump, get_pdf_dir, sanitize_filename
+    state = state if state is not None else {}
     con = A.open_catalog()
     if con is None:
+        state.update(status="no_catalog")
         return {"status": "no_catalog", "hint": "python -m mouseion.annas_catalog build"}
     router = get_router()
-    tot = {"checked": 0, "skipped_tried": 0, "with_candidates": 0, "found": 0, "missed": 0}
+    tot = {"checked": 0, "skipped_tried": 0, "with_candidates": 0, "found": 0, "missed": 0, "retry_later": 0}
+    state.update(status="running", **tot, quota=quota(router), found_items=state.get("found_items", []))
     with RefDatabase() as db:
         refs = _targets(db, limit)
+    state["total"] = len(refs)
     pdf_dir = get_pdf_dir()
-    async with httpx.AsyncClient(follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        for ref in refs:
-            rid, eh = ref._db_id, router.entry_hash(ref)
-            if router.was_tried(rid, LEDGER, eh):
-                tot["skipped_tried"] += 1
-                continue
-            tot["checked"] += 1
-            cands = candidates(ref, con)
-            if not cands:
-                if not dry_run:
-                    router.record_attempt(rid, LEDGER, eh, "miss")
-                continue
-            tot["with_candidates"] += 1
-            if dry_run:
-                continue
-            name = sanitize_filename(ref)
-            dest = pdf_dir / name
-            hit = None
-            _tally_bump(SOURCE, "tried")
-            for c in cands:
-                if await fetch_md5(client, c["md5"], dest):
-                    hit = c
+    status = "done"
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            i = 0
+            while i < len(refs):
+                if stop is not None and stop.is_set():
+                    status = "stopped"
                     break
-            if hit:
-                _tally_bump(SOURCE, "found")
-                with RefDatabase() as db:
-                    db.update_integration_ids(rid, pdf_local=str(dest), pdf_path=name)
-                router.record_attempt(rid, LEDGER, eh, "hit")
-                tot["found"] += 1
-                progress(json.dumps({"ref": rid, "md5": hit["md5"], "match": hit["match"], "file": name}))
-            else:
-                router.record_attempt(rid, LEDGER, eh, "miss")
-                tot["missed"] += 1
-    con.close()
-    return {"status": "ok", **tot}
+                ref = refs[i]
+                rid, eh = ref._db_id, router.entry_hash(ref)
+                if router.was_tried(rid, LEDGER, eh):
+                    tot["skipped_tried"] += 1
+                    i += 1
+                    continue
+                cands = candidates(ref, con)
+                if not cands:
+                    tot["checked"] += 1
+                    if not dry_run:
+                        router.record_attempt(rid, LEDGER, eh, "miss")
+                    i += 1
+                    state.update(tot)
+                    continue
+                if dry_run:
+                    tot["checked"] += 1
+                    tot["with_candidates"] += 1
+                    i += 1
+                    continue
+                name = sanitize_filename(ref)
+                dest = pdf_dir / name
+                outcomes, hit = [], None
+                try:
+                    for c in cands:
+                        o = await fetch(client, c["md5"], dest, router)
+                        outcomes.append(o)
+                        if o == "found":
+                            hit = c
+                            break
+                except QuotaPaused:
+                    state.update(tot, quota=quota(router))
+                    if not wait_for_quota:
+                        status = "paused"
+                        break
+                    state["status"] = "waiting for tomorrow's budget"
+                    while not router.can_call(QUOTA_API):
+                        if stop is not None and stop.is_set():
+                            break
+                        await asyncio.sleep(60)
+                    state["status"] = "running"
+                    continue                                   # same reference again, with fresh budget
+                tot["checked"] += 1
+                tot["with_candidates"] += 1
+                _tally_bump(SOURCE, "tried")
+                if hit:
+                    _tally_bump(SOURCE, "found")
+                    with RefDatabase() as db:
+                        db.update_integration_ids(rid, pdf_local=str(dest), pdf_path=name)
+                    router.record_attempt(rid, LEDGER, eh, "hit")
+                    tot["found"] += 1
+                    item = {"ref": rid, "title": (ref.title or "")[:120], "md5": hit["md5"], "match": hit["match"],
+                            "file": name}
+                    state["found_items"] = (state.get("found_items", []) + [item])[-20:]
+                    progress(json.dumps(item, ensure_ascii=False))
+                elif "trouble" in outcomes:
+                    tot["retry_later"] += 1                    # not a miss: a mirror could not be asked
+                else:
+                    router.record_attempt(rid, LEDGER, eh, "miss")
+                    tot["missed"] += 1
+                i += 1
+                state.update(tot, quota=quota(router))
+    finally:
+        con.close()
+        router.flush()
+    state.update(tot, status=status, quota=quota(router))
+    return {"status": status, **tot, "quota": quota(router)}
 
 
 def main(argv=None) -> int:
@@ -255,11 +380,12 @@ def main(argv=None) -> int:
     s = sub.add_parser("sweep")
     s.add_argument("--limit", type=int)
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--wait", action="store_true", help="when the daily budget is spent, wait for tomorrow and go on")
     t = sub.add_parser("try")
     t.add_argument("ref_id")
     a = ap.parse_args(argv)
     if a.cmd == "sweep":
-        res = asyncio.run(sweep(a.limit, a.dry_run))
+        res = asyncio.run(sweep(a.limit, a.dry_run, wait_for_quota=a.wait))
     else:
         from mouseion.db import RefDatabase
         with RefDatabase() as db:

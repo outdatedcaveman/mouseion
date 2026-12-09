@@ -109,3 +109,142 @@ def test_pdf_finder_asks_the_catalog_before_the_dead_website():
     from pathlib import Path
     src = Path(P.__file__).read_text(encoding="utf-8")
     assert src.index("Strategy 7.5: Anna's Archive through Mouseion's own catalog") < src.index("Strategy 8: Anna's")
+
+
+# ---- daily budget: the mirrors must never see more than the router allows ----
+
+class Router:
+    def __init__(self, slots):
+        self.slots, self.reports = slots, []
+
+    async def acquire(self, api, max_wait=10.0):
+        assert api == F.QUOTA_API
+        if self.slots <= 0:
+            return False
+        self.slots -= 1
+        return True
+
+    def report(self, api, code, ok):
+        self.reports.append((code, ok))
+
+
+class CodeClient:
+    def __init__(self, code):
+        self.code, self.calls = code, 0
+
+    async def get(self, url, timeout=None):
+        self.calls += 1
+        r = FakeResp("")
+        r.status_code = self.code
+        return r
+
+
+@pytest.fixture(autouse=True)
+def _fresh_blocks():
+    F._blocked.clear()
+    yield
+    F._blocked.clear()
+
+
+def test_a_spent_budget_pauses_instead_of_asking(monkeypatch, tmp_path):
+    monkeypatch.setenv("MOUSEION_MD5_MIRRORS", "https://m.example/ads.php?md5={md5}")
+    client = CodeClient(200)
+    with pytest.raises(F.QuotaPaused):
+        asyncio.run(F.fetch(client, MD5, tmp_path / "x.pdf", Router(0)))
+    assert client.calls == 0
+
+
+def test_blocked_or_down_mirrors_are_trouble_not_absent(monkeypatch, tmp_path):
+    monkeypatch.setenv("MOUSEION_MD5_MIRRORS", "https://a.example/{md5},https://b.example/{md5}")
+    assert asyncio.run(F.fetch(CodeClient(429), MD5, tmp_path / "x.pdf", Router(10))) == "trouble"
+    assert asyncio.run(F.fetch(CodeClient(404), MD5, tmp_path / "x.pdf", Router(10))) == "absent"
+
+
+def test_a_mirror_that_keeps_blocking_is_skipped(monkeypatch, tmp_path):
+    monkeypatch.setenv("MOUSEION_MD5_MIRRORS", "https://a.example/{md5}")
+    client, router = CodeClient(403), Router(100)
+    for _ in range(5):
+        asyncio.run(F.fetch(client, MD5, tmp_path / "x.pdf", router))
+    assert client.calls == F.BLOCKS_BEFORE_SKIP
+    assert all(not ok for _, ok in router.reports) and router.reports[0][0] == 403
+
+
+def test_the_router_has_a_small_md5_mirror_budget():
+    from mouseion.api_router import _DEFAULT_LIMITS
+    lim = _DEFAULT_LIMITS[F.QUOTA_API]
+    assert lim.per_day <= 1000 and lim.per_min <= 6 and lim.min_interval >= 5
+
+
+class SweepRouter(Router):
+    def __init__(self):
+        super().__init__(10)
+        self.attempts = []
+
+    def entry_hash(self, ref):
+        return "h"
+
+    def was_tried(self, rid, api, eh):
+        return False
+
+    def record_attempt(self, rid, api, eh, result):
+        self.attempts.append((rid, result))
+
+    def status(self):
+        return {F.QUOTA_API: {"day_count": 3, "per_day": 300, "cooldown_s": 0}}
+
+    def can_call(self, api):
+        return True
+
+    def flush(self):
+        pass
+
+
+def test_sweep_pauses_on_the_budget_and_never_marks_that_ref_missed(monkeypatch, tmp_path, con):
+    import contextlib
+
+    import mouseion.api_router as R
+    import mouseion.db as D
+    router = SweepRouter()
+    refs = []
+    for i in range(3):
+        r = ref(isbn="0521067910", title="Principia Mathematica")
+        r._db_id = f"r{i}"
+        refs.append(r)
+    monkeypatch.setattr(A, "open_catalog", lambda *a, **k: con)
+    monkeypatch.setattr(R, "get_router", lambda: router)
+    monkeypatch.setattr(F, "_targets", lambda db, limit: refs)
+    saved = []
+
+    class DB(contextlib.AbstractContextManager):
+        def __exit__(self, *a):
+            return False
+
+        def update_integration_ids(self, rid, **kw):
+            saved.append(rid)
+
+    monkeypatch.setattr(D, "RefDatabase", DB)
+    monkeypatch.setattr(P, "get_pdf_dir", lambda: tmp_path)
+    monkeypatch.setattr(P, "sanitize_filename", lambda r: f"{r._db_id}.pdf")
+    monkeypatch.setattr(P, "_tally_bump", lambda *a: None)
+    outcomes = iter(["found", "quota"])
+
+    async def fake_fetch(client, md5, dest, router=None, max_wait=120.0):
+        o = next(outcomes)
+        if o == "quota":
+            raise F.QuotaPaused("spent")
+        return o
+
+    monkeypatch.setattr(F, "fetch", fake_fetch)
+    state = {}
+    res = asyncio.run(F.sweep(state=state))
+    assert res["status"] == "paused" and res["found"] == 1
+    assert router.attempts == [("r0", "hit")] and saved == ["r0"]       # r1 paused: neither miss nor hit
+    assert state["status"] == "paused" and state["quota"]["per_day"] == 300
+
+
+def test_app_has_the_sweep_button_and_endpoints():
+    import importlib
+    web = importlib.import_module("mouseion.web")
+    assert 'id="btn-annas-sweep"' in web._HTML and "refreshAnnasSweep" in web._HTML
+    rules = {r.rule for r in web.app.url_map.iter_rules()}
+    assert {"/api/pdfs/annas-sweep", "/api/pdfs/annas-sweep/stop"} <= rules

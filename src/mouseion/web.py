@@ -1574,6 +1574,57 @@ def stop_all_pdfs():
     return jsonify({"ok": True, "message": "Not running"})
 
 
+# ---- one-time sweep through the offline Anna's Archive catalog (annas_fetch), with a daily mirror budget ----
+_annas_sweep_state: dict = {"status": "idle"}
+_annas_sweep_stop = threading.Event()
+_annas_sweep_lock = threading.Lock()
+
+
+@app.route("/api/pdfs/annas-sweep", methods=["GET", "POST"])
+def annas_sweep():
+    """GET: progress of the catalog sweep (and today's md5-mirror budget). POST: start it in the background.
+    The sweep pauses when the day's budget is spent and continues on its own the next day while the app runs."""
+    from . import annas_catalog as _ac
+    from . import annas_fetch as _af
+    with _annas_sweep_lock:
+        st = dict(_annas_sweep_state)
+    if request.method == "GET":
+        st["catalog"] = _ac.catalog_path().exists()
+        try:
+            st["quota"] = _af.quota()
+        except Exception:
+            pass
+        return jsonify(st)
+    if st.get("status") in ("running", "waiting for tomorrow's budget", "starting"):
+        return jsonify({"ok": True, "message": "Already running", **st})
+    if not _ac.catalog_path().exists():
+        return jsonify({"ok": False, "error": "The Anna's Archive catalog is not built yet "
+                        "(python -m mouseion.annas_catalog build)."}), 409
+    _annas_sweep_stop.clear()
+    with _annas_sweep_lock:
+        _annas_sweep_state.clear()
+        import time as _time
+        _annas_sweep_state.update(status="starting", started=_time.strftime("%Y-%m-%d %H:%M"))
+
+    def _worker():
+        import asyncio as _asyncio
+        try:
+            _asyncio.run(_af.sweep(state=_annas_sweep_state, stop=_annas_sweep_stop, wait_for_quota=True,
+                                   progress=lambda line: logging.info("annas sweep found: %s", line)))
+        except Exception as e:  # noqa: BLE001 - surface any failure in the panel
+            logging.exception("Anna's catalog sweep failed")
+            _annas_sweep_state.update(status="error", error=f"{type(e).__name__}: {e}")
+
+    threading.Thread(target=_worker, name="annas_catalog_sweep", daemon=True).start()
+    return jsonify({"ok": True, "status": "starting"})
+
+
+@app.route("/api/pdfs/annas-sweep/stop", methods=["POST"])
+def annas_sweep_stop():
+    _annas_sweep_stop.set()
+    return jsonify({"ok": True})
+
+
 @app.route("/api/pdfs/fetch-all", methods=["POST"])
 def fetch_all_pdfs():
     """Background job: download PDFs for all refs that don't have one yet."""
@@ -4984,6 +5035,22 @@ kbd {
       <button class="btn btn-ghost" id="btn-pdf-stop" onclick="stopPdfEngine()" disabled>⏹ Stop</button>
     </div>
 
+    <div style="border:1px solid var(--border);border-radius:6px;padding:10px;margin-bottom:16px" id="annas-sweep-box">
+      <div style="font-weight:600;margin-bottom:4px">📚 Books via the Anna's Archive catalog (one-time sweep)</div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.4">
+        Tries every reference still without a PDF (books with only an ISBN or a title too) against Mouseion's offline
+        Anna's Archive catalog and downloads matches by md5. A file is kept only if its md5 is exactly the catalog's.
+        Mirror requests are rationed per day so the mirrors don't ban us; when today's budget is spent the sweep
+        waits and continues tomorrow by itself.
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn btn-primary" id="btn-annas-sweep" onclick="startAnnasSweep()">📚 Find missing books</button>
+        <button class="btn btn-ghost" id="btn-annas-stop" onclick="stopAnnasSweep()" disabled>⏹ Stop</button>
+        <span id="annas-sweep-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div id="annas-sweep-found" style="font-size:12px;margin-top:6px;max-height:110px;overflow-y:auto"></div>
+    </div>
+
     <!-- Statistics Grid -->
     <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:16px;text-align:center" id="pdf-stats">
       <div style="background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:8px" title="Total references that have a PDF right now (file on disk or on Drive). This is the real cumulative number — it persists across runs.">
@@ -6284,6 +6351,7 @@ document.getElementById('btn-pdf-engine').addEventListener('click', async () => 
   } catch(e) {}
 
   await refreshPdfProgress();
+  await refreshAnnasSweep();
 
   if (pdfPollTimer) clearInterval(pdfPollTimer);
   pdfPollTimer = setInterval(async () => {
@@ -6293,6 +6361,7 @@ document.getElementById('btn-pdf-engine').addEventListener('click', async () => 
       return;
     }
     await refreshPdfProgress();
+    await refreshAnnasSweep();
   }, 2000);
 });
 
@@ -6312,6 +6381,45 @@ async function startPdfEngine() {
     document.getElementById('btn-pdf-start').disabled = false;
     document.getElementById('btn-pdf-stop').disabled = true;
   }
+}
+
+async function refreshAnnasSweep() {
+  try {
+    const r = await apiFetch('/api/pdfs/annas-sweep');
+    const d = await r.json();
+    const q = d.quota || {};
+    const active = ['running', 'starting', "waiting for tomorrow's budget"].includes(d.status);
+    document.getElementById('btn-annas-sweep').disabled = active || !d.catalog;
+    document.getElementById('btn-annas-stop').disabled = !active;
+    let txt = !d.catalog ? 'Catalog not built yet.' : (d.status || 'idle');
+    if (d.total) txt += ` · ${(d.checked || 0) + (d.skipped_tried || 0)}/${d.total} refs`;
+    if (d.found !== undefined) txt += ` · found ${d.found}`;
+    if (d.retry_later) txt += ` · retry later ${d.retry_later}`;
+    if (q.per_day) txt += ` · mirror budget today ${q.used_today}/${q.per_day}`;
+    if (q.cooling_s) txt += ` · cooling ${q.cooling_s}s`;
+    if (d.error) txt += ` · ${d.error}`;
+    document.getElementById('annas-sweep-status').textContent = txt;
+    const items = (d.found_items || []).slice().reverse();
+    document.getElementById('annas-sweep-found').innerHTML = items.map(it =>
+      `<div>✅ ${esc(it.title || it.file)} <span style="color:var(--muted)">(${esc(it.match)})</span></div>`).join('');
+  } catch (e) { /* panel stays as it was */ }
+}
+
+async function startAnnasSweep() {
+  document.getElementById('btn-annas-sweep').disabled = true;
+  try {
+    const r = await apiFetch('/api/pdfs/annas-sweep', { method: 'POST' });
+    const d = await r.json();
+    if (d.error) document.getElementById('annas-sweep-status').textContent = d.error;
+  } catch (e) {
+    document.getElementById('annas-sweep-status').textContent = `Error: ${e.message}`;
+  }
+  await refreshAnnasSweep();
+}
+
+async function stopAnnasSweep() {
+  await apiFetch('/api/pdfs/annas-sweep/stop', { method: 'POST' });
+  document.getElementById('annas-sweep-status').textContent = 'Stopping after the current reference…';
 }
 
 async function stopPdfEngine() {
