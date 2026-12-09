@@ -80,6 +80,9 @@ _DEFAULT_LIMITS: Dict[str, Limit] = {
     "base_search":      Limit(per_min=55,  per_day=40_000,  min_interval=1.05),  # BASE asks for 1 QPS
     "scihub":           Limit(per_min=10,  per_day=5_000,   min_interval=3.0),
     "annas":            Limit(per_min=10,  per_day=5_000,   min_interval=3.0),
+    # md5-addressed book mirrors used through the offline Anna's catalog (annas_fetch): small, shadow-library hosts
+    # that ban scrapers, so a deliberately low budget; MOUSEION_MD5_PER_DAY overrides the daily cap
+    "md5_mirror":       Limit(per_min=4,   per_day=int(os.environ.get("MOUSEION_MD5_PER_DAY", "300")), min_interval=8.0),
     "pdf_host":         Limit(per_min=120, per_day=200_000, min_interval=0.0),
     # --- web search (gray) ---
     "duckduckgo":       Limit(per_min=30,  per_day=20_000,  min_interval=1.0),
