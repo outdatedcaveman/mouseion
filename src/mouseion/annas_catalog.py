@@ -399,7 +399,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="mouseion.annas_catalog")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fetch")
-    sub.add_parser("build")
+    b = sub.add_parser("build")
+    b.add_argument("--raw", help="raw dir (default: the Mouseion data dir), e.g. its Drive copy under G:")
     sub.add_parser("stats")
     s = sub.add_parser("search")
     s.add_argument("query")
@@ -409,7 +410,7 @@ def main(argv=None) -> int:
     if a.cmd == "fetch":
         res = fetch()
     elif a.cmd == "build":
-        res = build()
+        res = build(Path(a.raw)) if a.raw else build()
     elif a.cmd == "stats":
         res = stats()
     else:

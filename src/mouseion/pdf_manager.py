@@ -359,7 +359,8 @@ async def _download_pdf_impl(
       5. CORE.ac.uk full-text search
       6. DOI via institutional proxy / EZproxy
       7. Sci-Hub (rate-limited, rotating mirrors)
-      8. Anna's Archive (rate-limited, rotating mirrors)
+      7.5 Anna's Archive via the local catalog (md5-verified download; mouseion.annas_fetch)
+      8. Anna's Archive website search (rate-limited, rotating mirrors)
 
     Returns the relative path (from the PDF dir) on success, or None.
     Stores the absolute file on disk and sets ``ref.pdf_path``.
@@ -595,7 +596,24 @@ async def _download_pdf_impl(
                 logger.info("Temporary failure using Sci-Hub: %s", e)
                 temporary_failure = True
 
-        # Strategy 8: Anna's Archive (last resort, rate-limited)
+        # Strategy 7.5: Anna's Archive through Mouseion's own catalog (md5 known offline, file verified by md5);
+        # works while the archive's live search is behind DDoS-Guard (mouseion.annas_fetch)
+        if _shadow_sources_on():
+            from . import annas_catalog as _ac
+            if _ac.catalog_path().exists():
+                _src("Anna's Archive catalog")
+                try:
+                    from .annas_fetch import lookup as _annas_catalog_lookup
+                    if await _annas_catalog_lookup(client, ref, dest):
+                        ref.pdf_path = filename
+                        return filename
+                except TemporaryDownloadError as e:
+                    logger.info("Temporary failure using Anna's catalog: %s", e)
+                    temporary_failure = True
+                except Exception as e:
+                    logger.debug("Anna's catalog lookup failed: %s", e)
+
+        # Strategy 8: Anna's Archive website search (last resort, rate-limited; DDoS-Guard blocks it since 2026-12)
         if _shadow_sources_on():
             _src("Anna's Archive")
             try:
