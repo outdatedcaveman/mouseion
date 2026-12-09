@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
 from pathlib import Path
 from urllib.parse import urljoin
@@ -141,6 +142,7 @@ def download_links(html: str, base: str) -> list[str]:
 
 
 QUOTA_API = "md5_mirror"   # api_router budget shared by the sweep and pdf_manager strategy 7.5 (see api_router)
+HEARTBEAT_S = 60          # the sweep logs its progress this often, so a long run can be judged (2026-12-09: silent 2 h)
 BLOCKS_BEFORE_SKIP = 3     # a mirror that blocks this many times in a row is skipped for the rest of the run
 DOWNLOADS_PER_PAGE = 2     # download links tried per mirror page (each one costs budget)
 
@@ -300,10 +302,18 @@ async def sweep(limit: int | None = None, dry_run: bool = False, progress=print,
     try:
         async with httpx.AsyncClient(follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
             i = 0
+            t0 = last_beat = time.time()
             while i < len(refs):
                 if stop is not None and stop.is_set():
                     status = "stopped"
                     break
+                if time.time() - last_beat >= HEARTBEAT_S:     # a log line per minute, found or not
+                    last_beat = time.time()
+                    done = tot["checked"] + tot["skipped_tried"]
+                    rate = done / max(1.0, last_beat - t0)
+                    progress(json.dumps({"progress": f"{done}/{len(refs)}", **tot, "refs_per_min": round(rate * 60, 1),
+                                         "eta_h": round((len(refs) - done) / rate / 3600, 1) if rate else None,
+                                         "quota": quota(router), "status": state.get("status")}))
                 ref = refs[i]
                 rid, eh = ref._db_id, router.entry_hash(ref)
                 if router.was_tried(rid, LEDGER, eh):
@@ -372,6 +382,15 @@ async def sweep(limit: int | None = None, dry_run: bool = False, progress=print,
     return {"status": status, **tot, "quota": quota(router)}
 
 
+def _lower_priority() -> None:
+    try:
+        import psutil
+        proc = psutil.Process()
+        proc.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
+    except Exception as e:  # noqa: BLE001 - best effort; the sweep still runs at normal priority
+        logger.debug("could not lower the sweep's priority: %s", e)
+
+
 def main(argv=None) -> int:
     import argparse
     import asyncio
@@ -385,7 +404,9 @@ def main(argv=None) -> int:
     t.add_argument("ref_id")
     a = ap.parse_args(argv)
     if a.cmd == "sweep":
-        res = asyncio.run(sweep(a.limit, a.dry_run, wait_for_quota=a.wait))
+        _lower_priority()                    # catalog matching is CPU work; never compete with Bruno's own apps
+        res = asyncio.run(sweep(a.limit, a.dry_run, progress=lambda line: print(line, flush=True),
+                                wait_for_quota=a.wait))
     else:
         from mouseion.db import RefDatabase
         with RefDatabase() as db:

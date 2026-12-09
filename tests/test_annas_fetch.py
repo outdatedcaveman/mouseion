@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import io
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -248,3 +249,31 @@ def test_app_has_the_sweep_button_and_endpoints():
     assert 'id="btn-annas-sweep"' in web._HTML and "refreshAnnasSweep" in web._HTML
     rules = {r.rule for r in web.app.url_map.iter_rules()}
     assert {"/api/pdfs/annas-sweep", "/api/pdfs/annas-sweep/stop"} <= rules
+
+
+def test_sweep_logs_a_heartbeat_even_without_finds(monkeypatch, tmp_path, con):
+    import contextlib
+
+    import mouseion.api_router as R
+    import mouseion.db as D
+    router = SweepRouter()
+    refs = []
+    for i in range(3):
+        r = ref(title=f"Some unknown book number {i} nobody has")
+        r._db_id = f"r{i}"
+        refs.append(r)
+    monkeypatch.setattr(A, "open_catalog", lambda *a, **k: con)
+    monkeypatch.setattr(R, "get_router", lambda: router)
+    monkeypatch.setattr(F, "_targets", lambda db, limit: refs)
+
+    class DB(contextlib.AbstractContextManager):
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(D, "RefDatabase", DB)
+    monkeypatch.setattr(P, "get_pdf_dir", lambda: tmp_path)
+    monkeypatch.setattr(F, "HEARTBEAT_S", 0)
+    lines = []
+    asyncio.run(F.sweep(progress=lines.append))
+    beats = [json.loads(x) for x in lines if '"progress"' in x]
+    assert beats and beats[-1]["progress"].endswith("/3") and "quota" in beats[-1]
