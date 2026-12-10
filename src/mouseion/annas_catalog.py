@@ -233,9 +233,10 @@ def _out(row: sqlite3.Row) -> dict:
 
 def search(query: str, n: int = 10, ext: Optional[str] = None, lang: Optional[str] = None,
            year_from: Optional[int] = None, year_to: Optional[int] = None,
-           con: Optional[sqlite3.Connection] = None) -> dict:
+           con: Optional[sqlite3.Connection] = None, fts: Optional[str] = None) -> dict:
     """ISBN / DOI / md5 go to the identifier index; anything else is a full-text search over title, author,
-    publisher and series (title weighted highest)."""
+    publisher and series (title weighted highest). `fts` is a ready FTS5 expression (column filters allowed) used
+    instead of the query text: callers that know the author use it to keep the match set small."""
     own = con is None
     con = con or open_catalog()
     if con is None:
@@ -270,7 +271,7 @@ def search(query: str, n: int = 10, ext: Optional[str] = None, lang: Optional[st
                                f"WHERE i.code IN ({ph}){extra} LIMIT ?", [*codes, *args, n]).fetchall()
             how = "identifier"
         else:
-            fq = _fts_query(q)
+            fq = fts or _fts_query(q)
             if not fq:
                 return {"status": "empty_query"}
             rows = con.execute(

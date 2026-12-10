@@ -77,6 +77,21 @@ def _same_work(want: str, got: str) -> bool:
     return fuzz.partial_ratio(_norm(want), _norm(got)) >= 80
 
 
+_STOP = frozenset("""a an and the of in on for to from with by at as or is are be its into over under about
+    de la le les des du et el los las y en del di il della und der die das von zur zum im""".split())
+
+
+def title_fts(title: str, surname: str = "", k: int = 4) -> str:
+    """A narrow FTS5 expression for the title lookup: the author's surname in the author column and the k longest
+    title words (no stopwords) in the title column. Matching every word of the title against 13.5 M rows read the
+    doclists of 'the', 'of', 'and' each time and took minutes per reference on the 8 GB PC (2026-12-10)."""
+    words = [w for w in dict.fromkeys(_norm(title).split()) if len(w) > 2 and w not in _STOP]
+    words = sorted(words, key=len, reverse=True)[:k]
+    parts = [f'author:"{surname}"'] if surname else []
+    parts += [f'title:"{w}"' for w in words]
+    return " AND ".join(parts)
+
+
 def _year_ok(want, got) -> bool:
     try:
         return not want or not got or abs(int(got) - int(want)) <= 3
@@ -110,7 +125,8 @@ def candidates(ref, con: sqlite3.Connection | None = None, n: int = 5) -> list[d
                  or _same_work(title, r["title"])], "identifier")
         if title and len(out) < n:
             sur = _surname(ref)
-            res = A.search(title, n=20, ext="pdf", con=con)
+            fq = title_fts(title, sur)
+            res = A.search(title, n=20, ext="pdf", con=con, fts=fq) if fq else {}
             add([r for r in res.get("results", []) if title_ok(title, r.get("title", ""))
                  and (not sur or sur in _norm(r.get("author", "")))
                  and _year_ok(getattr(ref, "year", None), r.get("year"))], "title+author")
