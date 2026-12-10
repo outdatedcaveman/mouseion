@@ -144,17 +144,32 @@ def _md5_file(p: Path) -> str:
     return h.hexdigest()
 
 
+_MD5_IN = re.compile(r"[0-9a-f]{32}", re.IGNORECASE)
+
+
 def download_links(html: str, base: str) -> list[str]:
+    """File links on a mirror page, best first: links whose href looks like a download (get.php, ipfs, /main/<md5>)
+    before links that only say so in their text, and a text-only link must name a file (an md5 in its href).
+    The page's own menu ('DOWNLOAD' -> '#', 'Libgen' -> dump lists) and links back to the page are dropped: on
+    2026-12-10 they came before libgen.li's GET link and used up the two tries per page, so nothing downloaded."""
+    from urllib.parse import urldefrag
+
     from bs4 import BeautifulSoup
     soup = BeautifulSoup(html, "html.parser")
-    out = []
+    page = urldefrag(base)[0]
+    strong, weak = [], []
     for a in soup.find_all("a", href=True):
-        href, text = a["href"], a.get_text(" ", strip=True)
-        if _LINK_HREF.search(href) or _LINK_TEXT.search(text):
-            u = urljoin(base, href)
-            if u.startswith("http") and u not in out:
-                out.append(u)
-    return out
+        href, text = a["href"].strip(), a.get_text(" ", strip=True)
+        if not href or href.startswith("#"):
+            continue
+        u = urldefrag(urljoin(base, href))[0]
+        if not u.startswith("http") or u == page:
+            continue
+        if _LINK_HREF.search(href):
+            strong.append(u)
+        elif _LINK_TEXT.search(text) and _MD5_IN.search(href):
+            weak.append(u)
+    return list(dict.fromkeys(strong + weak))
 
 
 QUOTA_API = "md5_mirror"   # api_router budget shared by the sweep and pdf_manager strategy 7.5 (see api_router)

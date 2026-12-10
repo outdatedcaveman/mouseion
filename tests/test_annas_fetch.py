@@ -290,3 +290,17 @@ def test_title_lookup_still_finds_the_book_and_rejects_others(con):
     got = F.candidates(ref(title="Principia Mathematica, Vol. 1", authors=[author("Whitehead")], year=1910), con)
     assert [c["md5"] for c in got] == [MD5]
     assert F.candidates(ref(title="Principia Mathematica, Vol. 1", authors=[author("Newton")], year=1910), con) == []
+
+
+def test_mirror_menu_links_never_crowd_out_the_get_link():
+    """libgen.li ads.php on 2026-12-10: menu links (DOWNLOAD -> '#', 'Libgen' dump lists) came before GET."""
+    md5 = "aa4108b63064a58fdceb14decaa86b82"
+    base = f"https://libgen.li/ads.php?md5={md5}"
+    html = ('<a href="#">DOWNLOAD</a><a href="/dirlist.php?dir=dbdumps">Libgen</a>'
+            '<a href="http://libgen.rs/dbdumps/">libgen.rs (gen.lib.rus.ec)</a>'
+            '<a href="/index.php?req=fmode:last&topics%5B%5D=l">Libgen</a>'
+            f'<a href="setlang.php?md5={md5}&lang=ru">RU</a>'
+            f'<a href="get.php?md5={md5}&key=UL555">GET</a>')
+    links = F.download_links(html, base)
+    assert links[0] == f"https://libgen.li/get.php?md5={md5}&key=UL555"
+    assert all("dbdumps" not in u and "fmode" not in u and u != base for u in links)
