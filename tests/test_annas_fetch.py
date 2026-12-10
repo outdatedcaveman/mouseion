@@ -277,3 +277,16 @@ def test_sweep_logs_a_heartbeat_even_without_finds(monkeypatch, tmp_path, con):
     asyncio.run(F.sweep(progress=lines.append))
     beats = [json.loads(x) for x in lines if '"progress"' in x]
     assert beats and beats[-1]["progress"].endswith("/3") and "quota" in beats[-1]
+
+
+def test_title_lookup_is_narrow_author_plus_rare_words():
+    q = F.title_fts("The Theory of the Leisure Class: an economic study", "veblen")
+    assert q.startswith('author:"veblen"') and 'title:"leisure"' in q
+    assert '"the"' not in q and '"of"' not in q and q.count("title:") <= 4
+    assert F.title_fts("", "") == ""
+
+
+def test_title_lookup_still_finds_the_book_and_rejects_others(con):
+    got = F.candidates(ref(title="Principia Mathematica, Vol. 1", authors=[author("Whitehead")], year=1910), con)
+    assert [c["md5"] for c in got] == [MD5]
+    assert F.candidates(ref(title="Principia Mathematica, Vol. 1", authors=[author("Newton")], year=1910), con) == []
